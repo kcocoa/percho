@@ -35,10 +35,24 @@ jobs:
           test "$(git rev-parse HEAD)" = "$DEPS_SHA"
           test "$(git rev-parse HEAD~1)" = "$BASE_SHA"
           echo "node $(node -v), npm $(npm -v)"
-      - name: package-lock.json is what npm 10 produces for package.json
+      # npm 10.9.9 drops the "libc" fields that a newer npm wrote into the lock (already in the base), so compare without them.
+      - name: package-lock.json is what npm 10 produces for package.json (base and PR)
         run: |
-          npm install --package-lock-only --ignore-scripts
-          git diff --exit-code package-lock.json
+          check() {
+            npm install --package-lock-only --ignore-scripts
+            git diff --stat package-lock.json
+            git show HEAD:package-lock.json > /tmp/committed.json
+            node -e '
+              const assert = require("node:assert/strict");
+              const load = (f) => { const j = JSON.parse(require("fs").readFileSync(f, "utf8"));
+                for (const p of Object.values(j.packages)) delete p.libc; return j; };
+              assert.deepEqual(load("package-lock.json"), load("/tmp/committed.json"));
+              console.log("identical apart from libc");
+            '
+            git checkout -q -- package-lock.json
+          }
+          git checkout -q "$BASE_SHA" && check
+          git checkout -q "$DEPS_SHA" && check
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
