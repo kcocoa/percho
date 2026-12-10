@@ -1,0 +1,133 @@
+# Temporary: evidence for the renderer-dev-deps and lock-registry PRs. Delete with branch wip/pr-verify.
+name: Verify PRs
+
+on:
+  push:
+    branches:
+      - wip/pr-verify
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 0559966d8aef8fdf708602b04c2be8f67b1d705e
+  DEPS_SHA: 4c49318921bb5c549d52e6ec59efc130544cbc4c
+  LOCK_SHA: fa173067a457f771524faee8f515618978016725
+  PERCHO_BUILD_RELEASE_TAG: v0.7.10
+  PERCHO_BUILD_SOURCE_COMMIT: 3297ae97a596eb3b667270725c65e9913cf88e50
+  NODE_OPTIONS: --max-old-space-size=4096
+
+jobs:
+  renderer-dev-deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/renderer-dev-deps
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Branch tip is the PR commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$DEPS_SHA"
+          test "$(git rev-parse HEAD~1)" = "$BASE_SHA"
+          echo "node $(node -v), npm $(npm -v)"
+      - name: package-lock.json is what npm 10 produces for package.json
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          git diff --exit-code package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run test
+      - name: Runtime manifest from v0.7.10
+        run: |
+          base=https://github.com/Jaxton07/percho/releases/download/v0.7.10
+          curl -fsSL "$base/runtime-linux-x64.json" -o /tmp/x64.json
+          curl -fsSL "$base/runtime-linux-arm64.json" -o /tmp/arm64.json
+          jq -s '(.[0]|del(.arch,.asset,.url,.sha256,.bytes)) + {artifacts:(map({(.arch):{asset,url,sha256,bytes}})|add)}' \
+            /tmp/x64.json /tmp/arm64.json > /tmp/manifest.json
+      - name: Build and package A (base) and B (PR)
+        run: |
+          git worktree add /tmp/A "$BASE_SHA"
+          for side in A B; do
+            dir=$([ "$side" = A ] && echo /tmp/A || echo "$PWD")
+            echo "::group::$side"
+            (cd "$dir" && { [ "$side" = B ] || npm ci; } \
+              && mkdir -p packages/desktop/resources/remote-runtime \
+              && cp /tmp/manifest.json packages/desktop/resources/remote-runtime/manifest.json \
+              && npm run build)
+            cat > /tmp/builder-$side.json <<JSON
+          { "extends": "$dir/packages/desktop/electron-builder.yml",
+            "directories": { "output": "/tmp/dist-$side" },
+            "electronDist": "$dir/node_modules/electron/dist",
+            "extraMetadata": { "version": "0.7.10",
+              "perchoBuildCommit": "3297ae97a596eb3b667270725c65e9913cf88e50", "productName": "Percho" } }
+          JSON
+            (cd "$dir/packages/desktop" && node ../../node_modules/electron-builder/cli.js \
+              --config /tmp/builder-$side.json --publish never --linux dir --x64)
+            echo "::endgroup::"
+          done
+      - name: A and B out/ are byte-for-byte identical
+        run: diff -r /tmp/A/packages/desktop/out packages/desktop/out && echo "out/ identical"
+      - name: Package sizes and renderer libraries in app.asar
+        run: |
+          node -e '
+            const { statSync } = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const { listPackage } = require("@electron/asar");
+            const moved = ["@dnd-kit/core", "@dnd-kit/modifiers", "@dnd-kit/sortable", "@lexical/extension",
+              "@lexical/history", "@lexical/react", "@lexical/rich-text", "lexical", "echarts", "katex",
+              "markstream-react", "mermaid", "monaco-editor", "react", "react-dom", "stream-markdown",
+              "stream-monaco", "thinking-orbs", "zustand"];
+            for (const side of ["A", "B"]) {
+              const app = `/tmp/dist-${side}/linux-unpacked`;
+              const asar = `${app}/resources/app.asar`;
+              const entries = listPackage(asar).map((e) => e.replace(/^\//, ""));
+              const present = moved.filter((p) => entries.some((e) => e.startsWith(`node_modules/${p}/`)));
+              const dirBytes = Number(execFileSync("du", ["-sb", app]).toString().split("\t")[0]);
+              console.log(`${side}: app.asar ${(statSync(asar).size / 1e6).toFixed(2)} MB, app dir ${(dirBytes / 1e6).toFixed(2)} MB`);
+              console.log(`${side}: moved packages present in app.asar (${present.length}/${moved.length}): ${present.join(" ") || "none"}`);
+              if (side === "B" && present.length) process.exit(1);
+            }
+          '
+      - name: check-local-storage-startup on packaged B
+        run: xvfb-run -a node scripts/check-local-storage-startup.mjs --app /tmp/dist-B/linux-unpacked/percho
+
+  lock-registry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/lock-registry
+          fetch-depth: 2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Branch tip is the PR commit; only resolved hosts changed
+        run: |
+          test "$(git rev-parse HEAD)" = "$LOCK_SHA"
+          test "$(git rev-parse HEAD~1)" = "$BASE_SHA"
+          if grep -q registry.npmmirror.com package-lock.json; then exit 1; fi
+          git diff --numstat HEAD~1
+          test "$(git diff --numstat HEAD~1)" = $'850\t850\tpackage-lock.json'
+          if git diff HEAD~1 -- package-lock.json | grep '^[-+][^-+]' | grep -v '"resolved": "https://registry\.'; then exit 1; fi
+      - name: Base lock fails with plain npm ci on npm 12
+        run: |
+          npm install -g npm@12
+          echo "npm $(npm -v)"
+          git checkout -q HEAD~1 -- package-lock.json
+          if npm ci --ignore-scripts > /tmp/base.log 2>&1; then echo "base unexpectedly installed"; exit 1; fi
+          grep -m1 -E "EALLOWREMOTE|Refusing to fetch" /tmp/base.log
+          git checkout -q HEAD -- package-lock.json
+          rm -rf node_modules
+      - name: PR lock installs with plain npm ci on npm 12
+        run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run test
